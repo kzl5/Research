@@ -139,30 +139,24 @@ def movement_cost(state, start):
 
 
 def stage_one(start, target, lower, upper, tau):
-    """Collect distinct configurations that reach the same TCP target."""
+    """Collect distinct feasible results using guesses around the original start."""
     rng = np.random.default_rng(RANDOM_SEED)
 
-    # Center random guesses near the target horizontally.
-    center = start.copy()
-    center[:2] += pose_error(start, target)[:2]
-
-    # Numerical seed exploration ranges around the center.
-    # x/y remain unbounded during optimization.
+    # Perturbation ranges around the original physical configuration.
     spread = np.r_[
-        0.75, 0.75,             # +/- 0.75 meters
-        np.pi,                  # +/- 180 degrees of chassis yaw
+        0.75, 0.75,             # +/- 0.75 meters in chassis x and y
+        np.pi,                  # +/- 180 degrees in chassis yaw
         np.full(6, np.pi),       # +/- 180 degrees per arm joint
     ]
 
     pool = []
 
     for attempt in range(MAX_ATTEMPTS):
-        seed = center + rng.uniform(-1.0, 1.0, 9) * spread
-
         if attempt == 0:
             seed = start.copy()
-        elif attempt == 1:
-            seed = center.copy()
+        else:
+            delta = rng.uniform(-1.0, 1.0, size=9) * spread
+            seed = start + delta
 
         seed = np.clip(seed, lower, upper)
 
@@ -203,7 +197,6 @@ def stage_one(start, target, lower, upper, tau):
         pool,
         key=lambda state: movement_cost(state, start),
     )
-
 
 def stage_two(pool, start, target, lower, upper, tau):
     """Refine candidates while preserving separation from accepted results."""
