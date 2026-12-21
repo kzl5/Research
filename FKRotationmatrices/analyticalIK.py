@@ -1003,11 +1003,21 @@ def calculate_max_manipulability():
 # This cell does not perform IK.
 
 
-def plot_manipulability_map(values, target=None, target_label=None):
-    """Plot the stored maximum Yoshikawa index at each XY cell."""
+def plot_manipulability_map(
+    values,
+    target=None,
+    target_label=None,
+    axis_length=None,
+):
+    """Plot manipulability with fixed black–blue–red color anchors."""
+
+    from matplotlib.colors import LinearSegmentedColormap
 
     if target is None:
         target = map_target
+
+    color_min = 0.00
+    color_max = 0.15
 
     dx = map_x[1] - map_x[0]
     dy = map_y[1] - map_y[0]
@@ -1019,23 +1029,22 @@ def plot_manipulability_map(values, target=None, target_label=None):
         map_y[-1] + dy / 2,
     ]
 
-    # NaN cells are gray. A valid zero index remains a data value.
     masked_values = np.ma.masked_invalid(values)
 
-    cmap = plt.get_cmap("viridis").copy()
-    cmap.set_bad("lightgray")
-
-    finite_values = values[np.isfinite(values)]
-
-    # Supply a valid color range even for an empty or all-zero map.
-    upper_limit = (
-        float(np.max(finite_values))
-        if finite_values.size > 0
-        else 1.0
+    # Positions are fractions of the fixed 0.00–0.20 range.
+    # N=257 includes an exact midpoint entry for blue at 0.10.
+    cmap = LinearSegmentedColormap.from_list(
+        "manip_black_blue_red",
+        [
+            (0.0, "black"),  # Index 0.00
+            (0.5, "yellow"),   # Index 0.10
+            (1.0, "red"),    # Index 0.20
+        ],
+        N=257,
     )
 
-    if upper_limit <= 0.0:
-        upper_limit = 1.0
+    cmap.set_bad("lightgray")
+    cmap.set_over("magenta")
 
     fig, ax = plt.subplots(figsize=(9, 8))
 
@@ -1044,26 +1053,118 @@ def plot_manipulability_map(values, target=None, target_label=None):
         origin="lower",
         extent=extent,
         cmap=cmap,
-        vmin=0.0,
-        vmax=upper_limit,
+        vmin=color_min,
+        vmax=color_max,
         interpolation="nearest",
         aspect="equal",
     )
 
-    if (
-        extent[0] <= target[0, 3] <= extent[1]
-        and extent[2] <= target[1, 3] <= extent[3]
-    ):
-        ax.plot(
-            target[0, 3],
-            target[1, 3],
-            "r*",
-            markersize=13,
-            label="Target XY projection",
-        )
-        ax.legend(loc="upper right")
+    # Principal rotation vector expressed in world axes.
+    rotation_vector = Rotation.from_matrix(
+        target[:3, :3]
+    ).as_rotvec()
 
-    colorbar = fig.colorbar(image, ax=ax)
+    rotation_angle = np.linalg.norm(rotation_vector)
+    origin_xy = target[:2, 3]
+
+    if axis_length is None:
+        axis_length = 0.07 * min(
+            extent[1] - extent[0],
+            extent[3] - extent[2],
+        )
+
+    if axis_length <= 0:
+        raise ValueError("axis_length must be positive.")
+
+    target_visible = (
+        extent[0] <= origin_xy[0] <= extent[1]
+        and extent[2] <= origin_xy[1] <= extent[3]
+    )
+
+    if target_visible:
+        ax.plot(
+            origin_xy[0],
+            origin_xy[1],
+            marker="o",
+            color="white",
+            markeredgecolor="black",
+            markersize=6,
+            zorder=8,
+        )
+
+        note = None
+
+        if rotation_angle < 1e-12:
+            note = "Zero rotation: no unique rotation axis."
+
+        else:
+            unit_axis = rotation_vector / rotation_angle
+            projected_axis = unit_axis[:2]
+
+            if np.linalg.norm(projected_axis) < 1e-9:
+                note = "Rotation axis is vertical: zero XY projection."
+
+            else:
+                endpoint_xy = (
+                    origin_xy + axis_length * projected_axis
+                )
+
+                # White arrow remains distinct from the heat-map colors.
+                ax.annotate(
+                    "",
+                    xy=endpoint_xy,
+                    xytext=origin_xy,
+                    arrowprops={
+                        "arrowstyle": "-|>",
+                        "facecolor": "white",
+                        "edgecolor": "black",
+                        "lw": 1.5,
+                        "mutation_scale": 18,
+                    },
+                    zorder=6,
+                )
+
+                ax.annotate(
+                    "Rotation axis XY",
+                    xy=endpoint_xy,
+                    xytext=(5, 5),
+                    textcoords="offset points",
+                    color="black",
+                    fontsize=10,
+                    bbox={
+                        "facecolor": "white",
+                        "edgecolor": "none",
+                        "alpha": 0.85,
+                    },
+                    zorder=7,
+                )
+
+        if note is not None:
+            ax.text(
+                0.02,
+                0.02,
+                note,
+                transform=ax.transAxes,
+                fontsize=9,
+                bbox={
+                    "facecolor": "white",
+                    "edgecolor": "gray",
+                    "alpha": 0.9,
+                },
+                zorder=9,
+            )
+
+    ax.set_xlim(extent[0], extent[1])
+    ax.set_ylim(extent[2], extent[3])
+
+    colorbar = fig.colorbar(
+        image,
+        ax=ax,
+        ticks=[0.00, 0.05, 0.10, 0.15, 0.20],
+        extend="max",
+        format="%.2f",
+    )
+
     colorbar.set_label(
         "Maximum Yoshikawa index w (DH lengths in meters)"
     )
@@ -1073,26 +1174,25 @@ def plot_manipulability_map(values, target=None, target_label=None):
         precision=3,
         suppress_small=True,
     )
-    rotation_vector = np.rad2deg(
-        Rotation.from_matrix(target[:3, :3]).as_rotvec()
-    )
+
     rotation = np.array2string(
-        rotation_vector,
+        np.rad2deg(rotation_vector),
         precision=1,
         suppress_small=True,
     )
+
+    heading = "Maximum arm manipulability"
+
+    if target_label is not None:
+        heading += f" — {target_label}"
 
     ax.set(
         xlabel="Chassis world X (m)",
         ylabel="Chassis world Y (m)",
         title=(
-            (
-                f"Maximum arm manipulability — {target_label}\n"
-                if target_label is not None
-                else "Maximum arm manipulability\n"
-            )
-            + "Across returned IK branches and sampled chassis yaws\n"
-            + f"Target pose: xyz={position} m; Rx, Ry, Rz={rotation} deg"
+            f"{heading}\n"
+            "Across returned IK branches and sampled chassis yaws\n"
+            f"Target: xyz={position} m; rotation vector={rotation} deg"
         ),
     )
 
