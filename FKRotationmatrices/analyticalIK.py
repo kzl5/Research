@@ -3,7 +3,7 @@
 # Run this cell first in VS Code or Spyder.
 # Collision-filtered analytical reachability and maximum arm manipulability.
 # This script checks final configurations, not continuous motion paths.
-# Install dependencies: python -m pip install numpy scipy sympy matplotlib python-fcl
+# Install dependencies: python -m pip install numpy scipy sympy matplotlib python-fcl plotly
 
 import time
 from dataclasses import dataclass
@@ -15,7 +15,6 @@ import sympy as sp
 import matplotlib.pyplot as plt
 
 from matplotlib.colors import ListedColormap, BoundaryNorm, LinearSegmentedColormap
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 try:
     import fcl
@@ -1007,27 +1006,45 @@ def plot_map(result, target_label=None):
     return fig
 
 
-def draw_rotation_axis_xy(ax, target, extent):
-    """Retain the original projected principal rotation-axis arrow."""
-    p = target[:2,3]
+def draw_target_axes_xy(ax, target, extent):
+    """Project the target's LOCAL X and Y axes onto the world XY plane."""
+    from matplotlib.lines import Line2D
+
+    p = target[:2, 3]
     if not (extent[0] <= p[0] <= extent[1]
             and extent[2] <= p[1] <= extent[3]):
         return
-    rv = Rotation.from_matrix(target[:3,:3]).as_rotvec()
-    angle = np.linalg.norm(rv)
-    if angle < 1e-12:
-        return  # No unique rotation axis at the identity orientation.
-    direction = rv[:2] / angle
-    if np.linalg.norm(direction) < 1e-9:
-        return  # Vertical axis has no XY projection.
-    length = .07*min(extent[1]-extent[0],extent[3]-extent[2])
-    end = p + length*direction
-    ax.annotate("", xy=end, xytext=p,
-                arrowprops=dict(arrowstyle="-|>", facecolor="white",
-                                edgecolor="black", lw=1.4), zorder=8)
-    ax.annotate("Rotation axis XY", xy=end, xytext=(5,5),
-                textcoords="offset points",fontsize=9,
-                bbox=dict(facecolor="white",edgecolor="none",alpha=.8))
+
+    # Columns 0 and 1 of R are the target's local X and Y directions,
+    # expressed in world coordinates. Their first two components are
+    # the XY projections. Do NOT normalize the projections: a tilted
+    # axis should have a shorter arrow, and a vertical axis has length 0.
+    length = .09 * min(extent[1]-extent[0], extent[3]-extent[2])
+    handles, labels = ax.get_legend_handles_labels()
+    for k, (color, label) in enumerate([("red", "TCP X"), ("green", "TCP Y")]):
+        projected = target[:2, k]
+        if np.linalg.norm(projected) < 1e-9:
+            handles.append(Line2D([], [], color=color, marker="o", ls="none"))
+            labels.append(f"{label} (vertical; zero projection)")
+            continue
+        # Slightly narrower green arrow lets the red arrow remain visible
+        # if these two projections happen to be collinear.
+        end = p + length * projected
+        ax.annotate(
+            "", xy=end, xytext=p,
+            arrowprops=dict(arrowstyle="-|>", color=color,
+                            lw=3.0 if k == 0 else 1.7,
+                            linestyle="-" if k == 0 else "--",
+                            mutation_scale=15, shrinkA=0, shrinkB=0,
+                            connectionstyle="arc3,rad=0"),
+            zorder=8+k,
+        )
+        handles.append(Line2D([], [], color=color, linewidth=2.5,
+                              linestyle="-" if k == 0 else "--",
+                              marker=">", markersize=6))
+        labels.append(f"{label} XY")
+    ax.legend(handles, labels, loc="upper right", fontsize=8,
+              framealpha=.95)
 
 
 def draw_target_axes(ax, target, length, origin=None, labels=True):
@@ -1057,7 +1074,9 @@ def orientation_inset(ax, target):
     ax.set_box_aspect((1,1,1))
     ax.set_xticks([-1,0,1]); ax.set_yticks([-1,0,1]); ax.set_zticks([-1,0,1])
     ax.tick_params(labelsize=7)
-    ax.view_init(elev=25, azim=35)
+    # Conventional Z-up view: X on the left/front, Y on the right,
+    # Z vertical. Only the camera changes; never permute R's rows.
+    ax.view_init(elev=25, azim=-55)
 
 
 # Fixed limits and color anchors from the supplied script: its actual
@@ -1083,7 +1102,7 @@ def plot_manipulability_map(result, target_label=None):
                    vmin=0, vmax=MANIP_COLOR_MAX,
                    interpolation="nearest", aspect="equal")
     mark_target_xy(ax, result.target, extent)
-    draw_rotation_axis_xy(ax, result.target, extent)
+    draw_target_axes_xy(ax, result.target, extent)
     fig.colorbar(im, ax=ax, ticks=np.linspace(0, MANIP_COLOR_MAX, 4),
                  location="bottom", shrink=.85, aspect=30, pad=.13, extend="max",
                  label="Maximum collision-free Yoshikawa index")
@@ -1141,125 +1160,302 @@ def print_parking_configuration(config):
 # WIRE FRAME VISUALIZATION
 # ============================================================
 
-def draw_box(ax, T, size, color="gray", alpha=.12):
-    """Draw a transformed box with full dimensions size."""
+def box_vertices(T, size):
+    """Eight world-frame corners of a box with full side lengths size."""
     corners = np.array([[i,j,k] for i in (-1,1) for j in (-1,1)
                         for k in (-1,1)], float) * np.asarray(size)/2
-    corners = corners @ T[:3,:3].T + T[:3,3]
-    faces = [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],
-             [0,2,6,4],[1,3,7,5]]
-    ax.add_collection3d(Poly3DCollection(
-        [corners[f] for f in faces], facecolor=color,
-        edgecolor=color, linewidth=.8, alpha=alpha))
-    return corners
+    return corners @ T[:3,:3].T + T[:3,3]
 
 
-def draw_capsule_surface(ax, T, radius, length, color):
-    """Plot cylinder and hemispherical ends using the FCL geometry's pose."""
-    theta = np.linspace(0,2*np.pi,20)
-    # The (rho,z) profile runs from lower pole to upper pole and explicitly
-    # includes both cylinder endpoints. length=0 produces a sphere.
-    a = np.linspace(-np.pi/2,0,8)
-    b = np.linspace(0,np.pi/2,8)
-    rho = radius*np.cos(np.r_[a,b])
-    z = np.r_[-length/2+radius*np.sin(a), length/2+radius*np.sin(b)]
+def revolved_surface(T, rho, z, n=32):
+    """Generate a surface of revolution in the given world-frame pose."""
+    theta = np.linspace(0, 2*np.pi, n)
     rr, tt = np.meshgrid(rho, theta)
     zz = np.broadcast_to(z, rr.shape)
     local = np.stack([rr*np.cos(tt), rr*np.sin(tt), zz], axis=-1)
-    world = local @ T[:3,:3].T + T[:3,3]
-    ax.plot_surface(world[:,:,0], world[:,:,1], world[:,:,2],
-                    color=color, alpha=.15, linewidth=0, shade=True)
-    return world.reshape(-1,3)
+    return local @ T[:3,:3].T + T[:3,3]
+
+
+def capsule_surface(T, radius, length):
+    """Cylinder plus two hemispherical ends; length=0 gives a sphere."""
+    a = np.linspace(-np.pi/2, 0, 10)
+    b = np.linspace(0, np.pi/2, 10)
+    rho = radius*np.cos(np.r_[a,b])
+    z = np.r_[-length/2+radius*np.sin(a), length/2+radius*np.sin(b)]
+    return revolved_surface(T, rho, z)
 
 
 def plot_parking_configuration(config, *, show_capsules=True, show_keepouts=True,
                                title=None):
-    """Draw one stored/queried configuration; no IK or map recomputation."""
+    """Return an interactive Plotly 3D figure; no IK or map recomputation.
+
+    Use fig.show(renderer="browser") to open it in a browser. Drag to
+    rotate, scroll to zoom, use the toolbar to pan or reset the view, and
+    hover over the DH joint markers to see their angles and coordinates.
+    """
     if config is None:
         raise ValueError("Cannot plot a parking pose with no accepted configuration.")
-    fig = plt.figure(figsize=(11,8), layout="constrained")
-    grid = fig.add_gridspec(1,2, width_ratios=[3,1])
-    ax = fig.add_subplot(grid[0,0], projection="3d")
-    detail = fig.add_subplot(grid[0,1])
-    detail.axis("off")
+    try:
+        import plotly.graph_objects as go
+    except ImportError as exc:
+        raise ImportError(
+            "Interactive parking plots require Plotly: python -m pip install plotly"
+        ) from exc
+    from matplotlib.colors import to_hex
+
+    fig = go.Figure()
     scene = config.scene
-    T_base = np.asarray(config.base_function(config.x,config.y,config.yaw),float)
+    T_base = np.asarray(config.base_function(config.x,config.y,config.yaw), float)
     T0 = T_base @ config.mount
     frames = arm_frames(config.joints)
     world_frames = T0 @ frames
     points = world_frames[:,:3,3]
     bounds = [points]
 
-    # Arm DH origins form a kinematic wireframe. They identify joint axes,
-    # not necessarily the physical centers of the offset joint housings.
-    ax.plot(*points.T, "o--", color="black", lw=1.5, ms=4, label="DH chain")
-    # Offset labels slightly so they do not sit on the joint markers.
-    for i in range(6):
-        offset = .022 * np.array([(-1)**i, (-1)**(i//2), .7])
-        ax.text(*(points[i]+offset), f"q{i+1}", color="black", fontsize=9)
-    ax.text(*(points[6]+np.array([.02,.02,.02])), "TCP", fontsize=9)
+    def add_surface(world, color, name, group, showlegend=False, opacity=.20):
+        """Add a transparent surface derived from the collision geometry."""
+        fig.add_trace(go.Surface(
+            x=world[:,:,0], y=world[:,:,1], z=world[:,:,2],
+            surfacecolor=np.zeros(world.shape[:2]),
+            colorscale=[[0,color],[1,color]], cmin=0, cmax=1,
+            showscale=False, opacity=opacity, hoverinfo="skip",
+            name=name, legendgroup=group, showlegend=showlegend,
+        ))
+        bounds.append(world.reshape(-1,3))
+
+    def add_box(T, size, name, color, group, opacity, showlegend=True):
+        corners = box_vertices(T,size)
+        faces = np.array([[0,1,3,2],[4,5,7,6],[0,1,5,4],
+                          [2,3,7,6],[0,2,6,4],[1,3,7,5]])
+        triangles = np.concatenate([faces[:,[0,1,2]], faces[:,[0,2,3]]])
+        fig.add_trace(go.Mesh3d(
+            x=corners[:,0], y=corners[:,1], z=corners[:,2],
+            i=triangles[:,0], j=triangles[:,1], k=triangles[:,2],
+            color=color, opacity=opacity, hoverinfo="skip", flatshading=True,
+            name=name, legendgroup=group, showlegend=showlegend,
+        ))
+        # Draw the twelve edges so the box is visually identifiable even
+        # when its transparent faces are viewed from an oblique angle.
+        edges = sorted({tuple(sorted((int(f[k]),int(f[(k+1)%4]))))
+                        for f in faces for k in range(4)})
+        edge_points = []
+        for i,j in edges:
+            edge_points.extend([corners[i], corners[j], [np.nan]*3])
+        e = np.asarray(edge_points)
+        fig.add_trace(go.Scatter3d(
+            x=e[:,0], y=e[:,1], z=e[:,2], mode="lines",
+            line=dict(color=color,width=3), name=name,
+            legendgroup=group, showlegend=False, hoverinfo="skip",
+        ))
+        bounds.append(corners)
+
+    # The black chain joins DH-frame origins and is the kinematic wireframe.
+    # Joint q_i rotates about the Z axis of DH frame i-1. Its plotted
+    # marker is therefore an axis origin, not necessarily a physical
+    # joint-housing centroid. All seven DH origins are in the world frame.
+    joint_names = [f"q{i}" for i in range(1,7)] + ["TCP"]
+    hover = [f"Joint q{i+1}: {angle:.3f}°"
+             for i,angle in enumerate(config.joints_deg)] + ["Achieved TCP"]
+    fig.add_trace(go.Scatter3d(
+        x=points[:,0], y=points[:,1], z=points[:,2],
+        mode="lines+markers+text",
+        line=dict(color="#111827", width=4, dash="dash"),
+        marker=dict(size=5, color="#111827"),
+        text=joint_names, textposition="top center",
+        customdata=hover,
+        hovertemplate=("%{customdata}<br>World X: %{x:.4f} m"
+                       "<br>World Y: %{y:.4f} m"
+                       "<br>World Z: %{z:.4f} m<extra></extra>"),
+        name="DH joint origins",
+    ))
+
+    # Match the collision model exactly: use the same local capsule pose,
+    # radius and centerline length. Toggle the transparent surfaces as one
+    # group in the legend; their centerlines remain separately selectable.
     colors = plt.get_cmap("tab10")
-    for body in scene.capsules:
+    for idx,body in enumerate(scene.capsules):
         T = world_frames[body.frame] @ body.local_pose
-        ends = np.array([[0,0,-body.length/2],[0,0,body.length/2]])
+        ends = np.array([[0,0,-body.length/2], [0,0,body.length/2]])
         ends = ends @ T[:3,:3].T + T[:3,3]
-        color = colors(body.frame)
-        ax.plot(*ends.T, "-", color=color, lw=3, alpha=.85)
+        color = to_hex(colors(body.frame))
+        fig.add_trace(go.Scatter3d(
+            x=ends[:,0], y=ends[:,1], z=ends[:,2],
+            mode="lines+markers" if body.length < 1e-12 else "lines",
+            line=dict(color=color, width=6), marker=dict(color=color,size=5),
+            name="Capsule centerlines", legendgroup="centerlines",
+            showlegend=(idx==0),
+            hovertemplate=(f"{body.name}<br>Radius: {body.radius*1000:.1f} mm"
+                           f"<br>Centerline: {body.length*1000:.1f} mm<extra></extra>"),
+        ))
         bounds.append(ends)
         if show_capsules:
-            bounds.append(draw_capsule_surface(ax,T,body.radius,body.length,color))
+            add_surface(capsule_surface(T,body.radius,body.length),
+                        color,"Collision capsules","capsules",idx==0)
 
     chassis_pose = T_base @ pose_transform([0,0,scene.size[2]/2])
-    bounds.append(draw_box(ax,chassis_pose,scene.size))
-    # Mark the mounting plate origin and its vertical offset.
-    ax.scatter(*T0[:3,3], color="black", marker="s", s=30, label="Mount")
-    ax.scatter(*config.target[:3,3], color="purple", marker="*", s=110,
-               label="Desired TCP")
-    draw_target_axes(ax,config.target,.12)
-    bounds.extend([config.target[:3,3][None,:],
-        config.target[:3,3] + .132*config.target[:3,:3].T])
+    add_box(chassis_pose,scene.size,"Chassis","#758195","chassis",.15)
+
+    # Desired target as a diamond marker, with its full orientation triad.
+    # The achieved TCP is the last DH marker and can be inspected separately.
+    p = config.target[:3,3]
+    fig.add_trace(go.Scatter3d(
+        x=[p[0]], y=[p[1]], z=[p[2]], mode="markers",
+        marker=dict(color="#9333ea",size=7,symbol="diamond"),
+        name="Desired TCP",
+        hovertemplate="Desired TCP<br>X: %{x:.4f} m<br>Y: %{y:.4f} m<br>Z: %{z:.4f} m<extra></extra>",
+    ))
+    for k,(color,label) in enumerate([("red","TCP X"),("green","TCP Y"),("blue","TCP Z")]):
+        direction = config.target[:3,k]
+        end = p + .12*direction
+        fig.add_trace(go.Scatter3d(
+            x=[p[0],end[0]],y=[p[1],end[1]],z=[p[2],end[2]],
+            mode="lines+text", text=["",label], textposition="top center",
+            textfont=dict(color=color),
+            line=dict(color=color,width=5),name=label,legendgroup=label,
+            hoverinfo="skip",
+        ))
+        # Draw a small cone at the end of each axis. Unlike a screen-space
+        # arrowhead this rotates together with the 3D scene.
+        fig.add_trace(go.Cone(
+            x=[end[0]],y=[end[1]],z=[end[2]],
+            u=[direction[0]],v=[direction[1]],w=[direction[2]],
+            anchor="tip",sizemode="absolute",sizeref=.022,
+            colorscale=[[0,color],[1,color]],showscale=False,
+            hoverinfo="skip",name=label,legendgroup=label,showlegend=False,
+        ))
+        bounds.append(np.vstack([p,end]))
+    mount = T0[:3,3]
+    fig.add_trace(go.Scatter3d(
+        x=[mount[0]], y=[mount[1]], z=[mount[2]], mode="markers",
+        marker=dict(color="gray",size=5,symbol="square"),
+        name="Mount",hovertemplate="Mount<br>World Z: %{z:.4f} m<extra></extra>",
+    ))
+
     if show_keepouts:
-        for zone,T,_ in scene.obstacles:
+        for zone_idx,(zone,T,_) in enumerate(scene.obstacles):
+            name = zone["name"]
+            group = f"keepout_{zone_idx}"
             if zone["shape"] == "box":
-                bounds.append(draw_box(ax,T,zone["size"],"orange",.19))
+                add_box(T,zone["size"],name,"#e68a28",group,.20)
             elif zone["shape"] == "sphere":
-                bounds.append(draw_capsule_surface(ax,T,zone["radius"],0,"orange"))
+                add_surface(capsule_surface(T,zone["radius"],0),
+                            "#e68a28",name,group,True,.23)
             else:
-                # Exact cylinder display for cylindrical keep-out volumes.
-                a = np.linspace(0,2*np.pi,30)
-                z = np.array([-zone["height"]/2,zone["height"]/2])
-                aa,zz = np.meshgrid(a,z)
-                verts = np.stack([zone["radius"]*np.cos(aa),
-                                  zone["radius"]*np.sin(aa),zz],axis=-1)
-                verts = verts@T[:3,:3].T+T[:3,3]
-                ax.plot_surface(verts[:,:,0],verts[:,:,1],verts[:,:,2],
-                                color="orange",alpha=.2)
-                ax.add_collection3d(Poly3DCollection(
-                    list(verts),facecolor="orange",alpha=.15))
-                bounds.append(verts.reshape(-1,3))
-    # Equal physical scale prevents the arm from appearing geometrically distorted.
+                # Revolve a rectangular profile with closed, flat end caps.
+                radius, half = zone["radius"], zone["height"]/2
+                world = revolved_surface(
+                    T, np.array([0,radius,radius,0]),
+                    np.array([-half,-half,half,half]),
+                )
+                add_surface(world,"#e68a28",name,group,True,.23)
+
+    # Keep equal world scale and reserve a little room around the geometry.
+    # aspectmode="data" keeps one meter the same length on all three axes.
     all_points = np.vstack(bounds)
-    low, high = all_points.min(0), all_points.max(0)
-    middle = (low+high)/2
-    span = max(float(np.max(high-low)),.3)*.58
-    ax.set(xlim=(middle[0]-span,middle[0]+span),
-           ylim=(middle[1]-span,middle[1]+span),
-           zlim=(middle[2]-span,middle[2]+span),
-           xlabel="World X (m)",ylabel="World Y (m)",zlabel="World Z (m)")
-    ax.set_box_aspect((1,1,1))
-    ax.view_init(elev=25,azim=-55)
-    ax.legend(loc="upper left",fontsize=8)
-    detail.text(0,.95,
-        f"Parking pose\nX = {config.x:.3f} m\nY = {config.y:.3f} m\n"
-        f"Yaw = {np.rad2deg(config.yaw):.1f}°\n\n"
-        + "Arm joint angles\n"
-        + "\n".join(f"q{i+1} = {angle:8.2f}°"
-                   for i,angle in enumerate(config.joints_deg))
-        + f"\n\nManipulability\n{config.manipulability:.6f}",
-        transform=detail.transAxes, va="top",fontsize=11)
-    fig.suptitle(title or "Collision-free UR5e configuration (approximate model)")
+    lo,hi = all_points.min(0),all_points.max(0)
+    pad = max(.05,.06*float(np.max(hi-lo)))
+    details = (
+        f"<b>Parking pose</b><br>X = {config.x:.3f} m"
+        f"<br>Y = {config.y:.3f} m<br>Yaw = {np.rad2deg(config.yaw):.1f}°"
+        "<br><br><b>Arm joint angles</b><br>"
+        + "<br>".join(f"q{i+1} = {angle:.2f}°"
+                      for i,angle in enumerate(config.joints_deg))
+        + f"<br><br><b>Manipulability</b><br>{config.manipulability:.6f}"
+    )
+    fig.update_layout(
+        title=dict(text=title or "Collision-free UR5e configuration (approximate model)",
+                   x=.5,xanchor="center"),
+        template="plotly_white", autosize=True, height=740,
+        margin=dict(l=10,r=10,t=65,b=65),
+        scene=dict(
+            domain=dict(x=[0,.77],y=[0,1]),
+            xaxis=dict(title="World X (m)",range=[lo[0]-pad,hi[0]+pad]),
+            yaxis=dict(title="World Y (m)",range=[lo[1]-pad,hi[1]+pad]),
+            zaxis=dict(title="World Z (m)",range=[lo[2]-pad,hi[2]+pad]),
+            aspectmode="data",
+            camera=dict(eye=dict(x=1.45,y=-1.7,z=1.18),up=dict(x=0,y=0,z=1)),
+            dragmode="orbit",
+        ),
+        annotations=[dict(x=.79,y=.95,xref="paper",yref="paper",
+                          xanchor="left",yanchor="top",showarrow=False,
+                          text=details,align="left",font=dict(size=13))],
+        legend=dict(orientation="h",x=0,y=-.03,groupclick="togglegroup",
+                    font=dict(size=11)),
+        hoverlabel=dict(namelength=-1),
+    )
     return fig
 
+def show_parking_figure(fig, renderer="browser"):
+    """Display a Plotly figure in a browser with orbit/zoom/pan controls."""
+    fig.show(renderer=renderer, config=dict(scrollZoom=True,
+                                            displaylogo=False,
+                                            responsive=True))
+
+# %% Initialize interactive parking selection
+
+def enable_parking_selection(fig, result, target_number):
+
+    ax = fig.axes[0]
+
+    marker, = ax.plot(
+        [], [],
+        marker="o",
+        markerfacecolor="none",
+        markeredgecolor="cyan",
+        markeredgewidth=2,
+        markersize=10,
+        linestyle="none",
+    )
+
+    # Coordinate display inside the figure.
+    coordinate_text = ax.text(
+        0.02, 0.98,
+        "Click a parking position",
+        transform=ax.transAxes,
+        verticalalignment="top",
+        fontsize=10,
+        bbox=dict(facecolor="white", alpha=0.9),
+        zorder=20,
+    )
+
+    def on_click(event):
+
+        if event.inaxes != ax or event.button != 1:
+            return
+
+        # Find nearest evaluated grid cell.
+        ix = np.argmin(np.abs(result.x - event.xdata))
+        iy = np.argmin(np.abs(result.y - event.ydata))
+
+        x = result.x[ix]
+        y = result.y[iy]
+        w = result.maximum_values[iy, ix]
+
+        marker.set_data([x], [y])
+
+        status = (
+            f"Manipulability: {w:.6f}"
+            if np.isfinite(w)
+            else "Unreachable"
+        )
+
+        # Update the text within the figure.
+        coordinate_text.set_text(
+            f"Target: {target_number}\n"
+            f"X: {x:.6f} m\n"
+            f"Y: {y:.6f} m\n"
+            f"{status}"
+        )
+
+        # Print coordinates for the parking query function.
+        print(
+            f"({target_number}, {x:.8f}, {y:.8f}),",
+            flush=True
+        )
+
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect("button_press_event", on_click)
 
 # %% Calculate all maps -- run this cell once after model/target/grid changes
 
@@ -1315,11 +1511,19 @@ if __name__ == "__main__":
 
 # %% Plot stored manipulability maps -- rerun without calculating IK
 
-if __name__ == "__main__":
-    manipulability_figs = [plot_manipulability_map(r, f"Target {i}")
-                           for i,r in enumerate(map_results,1)]
-    plt.show()
+plt.close("all")
 
+manipulability_figs = []
+
+for i, result in enumerate(map_results, 1):
+
+    fig = plot_manipulability_map(result, f"Target {i}")
+
+    enable_parking_selection(fig, result, i)
+
+    manipulability_figs.append(fig)
+
+plt.show()
 
 # %% Query parking poses and plot them separately -- edit coordinates here
 
@@ -1329,10 +1533,25 @@ if __name__ == "__main__":
 PARKING_POSES_OF_INTEREST = [
     # (1, 0.60, 1.00),
     # (3, 1.20, 0.70),
+
+    # (1, 1.71, 0.46),
+    # (2, 1.65, 0.52),
+    # (3, 0.91, 0.42),
+    # (4, 1.75, 0.85),
+    # (5, 1.10, 0.58)
+
+    (3, 1.57, 1.00),
+    (3, 0.91, 1.55),
+    (3, 0.24, 1.01),
+    (3, 0.91, 0.38)
+
 ]
 # False: use nearest grid cell; no new IK. True: solve only the exact XY.
 EXACT_PARKING_QUERY = False
 SHOW_COLLISION_CAPSULES = True
+# "browser" opens each interactive figure in its own browser tab.
+# Use "notebook_connected" or another installed Plotly renderer if desired.
+PARKING_RENDERER = "browser"
 
 if __name__ == "__main__":
     queries = PARKING_POSES_OF_INTEREST.copy()
@@ -1350,9 +1569,10 @@ if __name__ == "__main__":
         print_parking_configuration(config)
         if config is not None:
             parking_configurations.append(config)
-            parking_figs.append(plot_parking_configuration(
+            fig = plot_parking_configuration(
                 config,show_capsules=SHOW_COLLISION_CAPSULES,
-                title=f"Target {i} — parking ({config.x:.3f}, {config.y:.3f}) m"))
-    plt.show()
+                title=f"Target {i} — parking ({config.x:.3f}, {config.y:.3f}) m")
+            parking_figs.append(fig)
+            show_parking_figure(fig, renderer=PARKING_RENDERER)
 
 # %%
