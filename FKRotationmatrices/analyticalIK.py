@@ -1,16 +1,29 @@
 # %% Imports, settings, and solver functions
 #
 # Run this cell first in VS Code or Spyder.
-# This script calculates kinematic reachability only.
-# It does not check collisions or plan robot motion.
+# Collision-filtered analytical reachability and maximum arm manipulability.
+# This script checks final configurations, not continuous motion paths.
+# Install dependencies: python -m pip install numpy scipy sympy matplotlib python-fcl
 
 import time
+from dataclasses import dataclass
+from itertools import combinations
+from copy import deepcopy
 
 import numpy as np
 import sympy as sp
 import matplotlib.pyplot as plt
 
-from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.colors import ListedColormap, BoundaryNorm, LinearSegmentedColormap
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+try:
+    import fcl
+except ImportError as exc:
+    raise ImportError(
+        "Collision checking requires python-fcl. Install it in your Python "
+        "environment using: python -m pip install python-fcl"
+    ) from exc
 from scipy.spatial.transform import Rotation
 
 
@@ -27,7 +40,8 @@ Y_VALUES = np.linspace(0, 2.0, 100)
 #
 # With a centered, aligned vertical mount and full-revolution
 # joint-1 coverage, joint 1 can absorb chassis yaw for this
-# collision-free kinematic reachability calculation.
+# kinematic reachability calculation without obstacles. Collision checks
+# can depend on yaw, so this map only describes the sampled heading.
 #
 # To test additional fixed headings, supply additional values.
 YAW_VALUES = np.array([0.0])
@@ -37,7 +51,13 @@ YAW_VALUES = np.array([0.0])
 #
 # Position uses meters. Rotation-vector components use radians.
 # The final three entries are NOT Euler angles.
-TARGET_POSE = [1.0,1.0,1.0, 0,0,0]
+TARGET_POSES = [
+    [1.0,1.0,1.0, 0,0,0],
+    [1.0,1.0,1.0, np.pi,0,0],
+    [1.0,1.0,1.0, 0,np.pi/2,0],
+    [1.0,1.0,1.0, -np.pi/2,0,0],
+    [1.0,1.0,1.0, np.pi/2,np.pi/2,np.pi/2],
+]
 
 # Height of the arm-base origin above the chassis floor origin.
 MOUNT_HEIGHT = 0.515
@@ -45,6 +65,36 @@ MOUNT_HEIGHT = 0.515
 # Acceptance tolerances for verification using forward kinematics.
 POSITION_TOL = 1e-5     # meters
 ANGLE_TOL = 1e-4        # radians
+
+# Chassis collision envelope, relative to its floor-level center.
+# 23 x 21 inches, converted to meters. The actual height was not supplied.
+# Assume a solid box up to the mounting plate as a conservative starting
+# approximation. Replace this with measured body/plate dimensions.
+CHASSIS_LENGTH = 23 * 0.0254
+CHASSIS_WIDTH = 21 * 0.0254
+CHASSIS_HEIGHT = MOUNT_HEIGHT
+
+# Clearance between prohibited collision pairs, in meters.
+# This is a preliminary engineering setting, not a validated safety margin.
+CLEARANCE = 0.005
+FLOOR_Z = 0.0
+
+# Optional static world-frame keep-out volumes. Examples (uncomment/edit):
+# Box size gives FULL lengths; cylinder height gives full cylinder length.
+# rotvec is a world-frame axis-angle rotation in radians, default [0,0,0].
+# No obstacles are assumed until the user specifies them.
+KEEP_OUT_ZONES = [
+    # dict(name="table", shape="box", center=[1.0, 0.3, 0.4],
+    #      size=[0.6, 0.3, 0.8], rotvec=[0, 0, 0]),
+    # dict(name="equipment", shape="sphere", center=[0.4, 0.5, 0.8],
+    #      radius=0.10),
+    # dict(name="post", shape="cylinder", center=[1.3, 1.4, 0.5],
+    #      radius=0.07, height=1.0),
+]
+
+# Extra representative q6 values at wrist singularities. Collision-free
+# members of a continuous singular family may still be missed.
+SINGULAR_Q6_SAMPLES = 24
 
 # Example permitted joint-angle ranges.
 LOWER_JOINTS = np.full(6, -2.0 * np.pi)
@@ -299,6 +349,7 @@ def singular_q6_choices(make_T14):
         Q_REFERENCE[5],
         *cuts[:-1],
         *midpoints,
+        *np.linspace(0, 2*np.pi, SINGULAR_Q6_SAMPLES, endpoint=False),
     ]
 
 
@@ -374,7 +425,7 @@ def closed_form_solutions(target_arm, arm_function):
 
         cosine5 = np.clip(cosine5, -1.0, 1.0)
 
-        # Frame 1 Y axis expressed in frame 0.
+        # Horizontal direction opposite standard-DH z_1, in frame 0.
         y1_axis = np.array([-s1, c1, 0.0])
 
         # These projections give abs(sin(q5)).
@@ -513,754 +564,795 @@ def closed_form_solutions(target_arm, arm_function):
     return solutions
 
 
-def solve_arm_ik(target_arm, arm_function):
-    """Return one verified solution, or None."""
 
-    solutions = closed_form_solutions(
-        target_arm, arm_function
+# ============================================================
+# COLLISION GEOMETRY
+# ============================================================
+# The following are APPROXIMATE capsule dimensions in meters.
+# Their sizes and lateral offsets are informed by the public UR5e model:
+# https://github.com/google-deepmind/mujoco_menagerie/blob/main/universal_robots_ur5e/ur5e.xml
+# They have been adapted to our nominal STANDARD DH frames, not copied as
+# MJCF poses. The fixed base housing is an estimated spherical approximation.
+# Measure/inspect the physical robot before relying on these dimensions.
+# No external tool beyond the nominal flange is modeled by default.
+#
+# Every tuple contains:
+# (name, attached DH frame number, local endpoint A, local endpoint B, radius).
+# Frame 0 is the mounting plate; frame i is after DH transform i.
+# Local coordinates rotate/translate with the link. A and B are centers
+# of the capsule's hemispherical ends, not its extreme outer endpoints.
+# In particular, the upper arm and forearm have real lateral offsets:
+# a line between successive DH frame origins alone is NOT their centerline.
+
+CAPSULES = [
+    # Approximate fixed housing: lower part overlaps its intended mount.
+    ("base_housing",   0, (0,0,.025), (0,0,.025), .075),
+    ("shoulder",       1, (0,-.100,0), (0,.020,0), .060),
+    ("shoulder_collar",2, (.425,0,.038), (.425,0,.158), .060),
+    ("upper_arm",      2, (.025,0,.138), (.425,0,.138), .050),
+    ("elbow_collar",   3, (.3922,0,.027), (.3922,0,.147), .055),
+    ("forearm",        3, (.0022,0,.007), (.3822,0,.007), .038),
+    ("wrist_1",       4, (0,-.1533,0), (0,-.0133,0), .040),
+    ("wrist_2",       5, (0,-.0003,0), (0,.1197,0), .040),
+    ("wrist_2_collar",5, (0,0,-.020), (0,0,.060), .040),
+    # Approximate the end-flange body with a short capsule.
+    # A sphere/capsule can overestimate the flange's axial extent.
+    ("wrist_3",       6, (0,0,-.0396), (0,0,0), .040),
+    # To add a tool: supply measured geometry in frame 6, e.g.
+    # ("tool", 6, (0,0,.03), (0,0,.12), .025),
+]
+
+# Explicit allowed-overlap list, in addition to primitives on the same
+# rigid link. These exclusions reflect the approximate connected joint
+# housings. Adjacent shafts (upper_arm / forearm) are still tested.
+# Inspect and refine the exclusions against the measured geometry.
+ALLOWED_SELF_PAIRS = [
+    ("base_housing", "shoulder"),
+    ("shoulder", "shoulder_collar"),
+    ("upper_arm", "elbow_collar"),
+    ("forearm", "wrist_1"),
+    ("wrist_1", "wrist_2"),
+    ("wrist_1", "wrist_2_collar"),
+    ("wrist_2", "wrist_3"),
+    ("wrist_2_collar", "wrist_3"),
+    # If a tool is added, list its intended attachment contacts explicitly.
+]
+
+
+def arm_frames(joints):
+    """Return all seven cumulative DH transforms, from frame 0 to frame 6."""
+    transforms = [np.eye(4)]
+    for theta, row in zip(joints, DH):
+        transforms.append(transforms[-1] @ dh_transform(theta, row))
+    return np.asarray(transforms)
+
+
+def local_capsule_transform(A, B):
+    """Return the center pose of an FCL capsule and its cylindrical length."""
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    delta = B - A
+    length = np.linalg.norm(delta)
+    T = np.eye(4)
+    T[:3, 3] = (A + B) / 2
+    if length > 1e-12:
+        # FCL's capsule axis is its local Z axis. Build an orthonormal
+        # basis whose Z column points along B-A. X and Y can be arbitrary
+        # perpendicular vectors because the capsule is axially symmetric.
+        z = delta / length
+        helper = np.eye(3)[np.argmin(np.abs(z))]
+        x = np.cross(helper, z)
+        x /= np.linalg.norm(x)
+        y = np.cross(z, x)
+        T[:3, :3] = np.column_stack([x, y, z])
+    return T, float(length)
+
+
+def fcl_transform(T):
+    """Convert a 4x4 homogeneous pose to the two components FCL expects."""
+    return fcl.Transform(
+        np.ascontiguousarray(T[:3, :3]),
+        np.ascontiguousarray(T[:3, 3]),
     )
 
-    if not solutions:
+
+def pose_transform(center, rotvec=(0, 0, 0)):
+    T = np.eye(4)
+    T[:3, 3] = center
+    T[:3, :3] = Rotation.from_rotvec(rotvec).as_matrix()
+    return T
+
+
+@dataclass
+class CapsuleBody:
+    name: str
+    frame: int
+    A: np.ndarray
+    B: np.ndarray
+    radius: float
+    local_pose: np.ndarray
+    length: float
+    obj: object
+
+
+class CollisionScene:
+    """Reusable FCL objects; update transforms instead of recreating geometry."""
+
+    def __init__(self):
+        self.clearance = float(CLEARANCE)
+        self.floor = float(FLOOR_Z)
+        self.size = np.array([CHASSIS_LENGTH, CHASSIS_WIDTH, CHASSIS_HEIGHT])
+        if not np.all(np.isfinite(self.size)) or np.any(self.size <= 0):
+            raise ValueError("Chassis dimensions must be positive and finite.")
+        if not np.isfinite(self.clearance) or self.clearance < 0:
+            raise ValueError("CLEARANCE must be nonnegative and finite.")
+        self.mount_height = float(MOUNT_HEIGHT)
+        self.capsules = []
+        for name, frame, A, B, radius in CAPSULES:
+            A, B = np.asarray(A, float), np.asarray(B, float)
+            T, length = local_capsule_transform(A, B)
+            if not 0 <= frame <= 6 or radius <= 0:
+                raise ValueError(f"Invalid capsule: {name}")
+            # FCL Capsule(radius, lz) takes the CENTERLINE length, excluding
+            # the hemispheres. Zero-length segments are modeled as spheres.
+            geometry = (fcl.Capsule(radius, length) if length > 1e-12
+                        else fcl.Sphere(radius))
+            self.capsules.append(CapsuleBody(
+                name, frame, A, B, radius, T, length,
+                fcl.CollisionObject(geometry),
+            ))
+
+        exclusions = {frozenset(pair) for pair in ALLOWED_SELF_PAIRS}
+        self.self_pairs = [
+            (a, b) for a, b in combinations(self.capsules, 2)
+            if a.frame != b.frame
+            and frozenset((a.name, b.name)) not in exclusions
+        ]
+        self.chassis = fcl.CollisionObject(fcl.Box(*self.size))
+
+        self.obstacles = []
+        for zone in deepcopy(KEEP_OUT_ZONES):
+            kind = zone["shape"]
+            if kind == "box":
+                geom = fcl.Box(*zone["size"])
+            elif kind == "sphere":
+                geom = fcl.Sphere(zone["radius"])
+            elif kind == "cylinder":
+                geom = fcl.Cylinder(zone["radius"], zone["height"])
+            else:
+                raise ValueError(f"Unknown keep-out shape: {kind}")
+            T = pose_transform(zone["center"], zone.get("rotvec", [0,0,0]))
+            self.obstacles.append((zone, T, fcl.CollisionObject(
+                geom, fcl_transform(T)
+            )))
+
+        self.collision_request = fcl.CollisionRequest()
+        self.distance_request = fcl.DistanceRequest()
+
+    def blocked(self, a, b, clearance=None):
+        """True for contact/penetration or a gap at most the clearance."""
+        margin = self.clearance if clearance is None else clearance
+        # Use a fresh result on every call. Old contacts must not persist.
+        if fcl.collide(a, b, self.collision_request,
+                       fcl.CollisionResult()) > 0:
+            return True
+        # FCL distance queries return the separation between whole volumes.
+        # At margin=0, still check a zero gap (touching surfaces).
+        distance = fcl.distance(a, b, self.distance_request,
+                                fcl.DistanceResult())
+        if not np.isfinite(distance):
+            raise RuntimeError("FCL returned a nonfinite separation distance.")
+        return distance <= margin
+
+    def set_chassis(self, T_world_chassis):
+        """The chassis floor origin is z=0; the box center is halfway up."""
+        T = T_world_chassis @ pose_transform([0, 0, self.size[2]/2])
+        self.chassis.setTransform(fcl_transform(T))
+        return T
+
+    def chassis_collision(self, T_world_chassis):
+        self.set_chassis(T_world_chassis)
+        # The chassis intentionally rests on the floor. Do not test that
+        # intended contact. Other fixed keep-out objects are prohibited.
+        for zone, _, obj in self.obstacles:
+            if self.blocked(self.chassis, obj):
+                return f"chassis / {zone['name']}"
         return None
 
-    return solutions[0].copy()
+    def check_arm(self, T_world_arm, frames):
+        """Return the first prohibited pair, or None if all checks pass."""
+        # The caller must first set the chassis pose using chassis_collision.
+        # Transform each link's collision geometry into the world frame.
+        for body in self.capsules:
+            world_frame = T_world_arm @ frames[body.frame]
+            body.obj.setTransform(fcl_transform(world_frame @ body.local_pose))
+
+            # A capsule's lowest occupied point is the lower centerline
+            # endpoint minus its radius. This is an exact plane test for
+            # our capsule geometry and avoids an unbounded FCL floor object.
+            A = world_frame[:3, :3] @ body.A + world_frame[:3, 3]
+            B = world_frame[:3, :3] @ body.B + world_frame[:3, 3]
+            if min(A[2], B[2]) - body.radius <= self.floor + self.clearance:
+                return f"{body.name} / floor"
+
+        for a, b in self.self_pairs:
+            if self.blocked(a.obj, b.obj):
+                return f"{a.name} / {b.name}"
+
+        for body in self.capsules:
+            # Fixed base housing intentionally contacts the mounting plate.
+            # Shoulder is checked for actual interference, but not clearance
+            # to its own mount (the approximate capsule sits ~2.5 mm above it).
+            if body.name != "base_housing":
+                margin = 0.0 if body.name == "shoulder" else self.clearance
+                if self.blocked(body.obj, self.chassis, margin):
+                    return f"{body.name} / chassis"
+            for zone, _, obj in self.obstacles:
+                if self.blocked(body.obj, obj):
+                    return f"{body.name} / {zone['name']}"
+        return None
 
 
 # ============================================================
-# REACHABILITY GRID AND PROGRESS REPORTING
+# GEOMETRIC JACOBIAN AND YOSHIKAWA INDEX
 # ============================================================
 
-def calculate_map(
-    x_values,
-    y_values,
-    yaw_values,
-    target,
-    base_function,
-    arm_function,
-    mount,
-):
-    """Evaluate fixed-base IK over the Cartesian XY grid."""
+def geometric_jacobian_for_manipulability(joints, frames=None):
+    """Arm-frame velocity Jacobian with the chassis stationary."""
+    if frames is None:
+        frames = arm_frames(joints)
+    p_tcp = frames[6, :3, 3]
+    origins = frames[:6, :3, 3]
+    axes = frames[:6, :3, 2]
+    linear = np.cross(axes, p_tcp - origins)
+    return np.vstack([linear.T, axes.T])
 
-    started = time.perf_counter()
-    last_report = started
 
+def yoshikawa_index(joints, frames=None):
+    J = geometric_jacobian_for_manipulability(joints, frames)
+    return float(np.prod(np.linalg.svd(J, compute_uv=False)))
+
+
+# ============================================================
+# SINGLE-PASS REACHABILITY AND MANIPULABILITY
+# ============================================================
+
+@dataclass
+class MapResult:
+    target: np.ndarray
+    x: np.ndarray
+    y: np.ndarray
+    yaws: np.ndarray
+    reachable: np.ndarray
+    maximum_values: np.ndarray
+    best_joints: np.ndarray
+    best_yaws: np.ndarray
+    stats: dict
+    scene: CollisionScene
+    base_function: object
+    arm_function: object
+    mount: np.ndarray
+
+
+@dataclass
+class ParkingConfiguration:
+    x: float
+    y: float
+    yaw: float
+    joints: np.ndarray
+    manipulability: float
+    target: np.ndarray
+    scene: CollisionScene
+    base_function: object
+    mount: np.ndarray
+
+    @property
+    def joints_deg(self):
+        return np.rad2deg(self.joints)
+
+    @property
+    def state(self):
+        return np.r_[self.x, self.y, self.yaw, self.joints]
+
+
+def best_at_parking(x, y, yaws, target, base_function, arm_function,
+                    mount, scene, stats=None):
+    """Evaluate all returned IK branches and select the best collision-free one."""
+    best = None
+    for yaw in yaws:
+        T_world_chassis = np.asarray(base_function(x, y, yaw), dtype=float)
+        T_world_arm = T_world_chassis @ mount
+        # Reject impossible positions before using analytical IK.
+        if np.linalg.norm(target[:3, 3] - T_world_arm[:3, 3]) > (
+            REACH_BOUND + POSITION_TOL
+        ):
+            continue
+        if scene.chassis_collision(T_world_chassis) is not None:
+            if stats is not None:
+                stats["chassis_rejected_yaws"] += 1
+            continue
+        target_arm = inverse_transform(T_world_arm) @ target
+        if stats is not None:
+            stats["ik_calls"] += 1
+        solutions = closed_form_solutions(target_arm, arm_function)
+
+        for joints in solutions:
+            if stats is not None:
+                stats["ik_branches"] += 1
+            frames = arm_frames(joints)
+            collision = scene.check_arm(T_world_arm, frames)
+            if collision is not None:
+                if stats is not None:
+                    stats["collision_rejected_branches"] += 1
+                    failures = stats["collision_pairs"]
+                    failures[collision] = failures.get(collision, 0) + 1
+                continue
+
+            # A branch that collides NEVER contributes to manipulability.
+            if stats is not None:
+                stats["accepted_branches"] += 1
+            w = yoshikawa_index(joints, frames)
+            if np.isfinite(w) and (best is None or w > best.manipulability):
+                best = ParkingConfiguration(
+                    float(x), float(y), float(yaw), joints.copy(), w,
+                    target.copy(), scene, base_function, mount.copy(),
+                )
+    return best
+
+
+def calculate_map(x_values, y_values, yaw_values, target, base_function,
+                  arm_function, mount, scene):
+    """One grid pass: reachability and maximum manipulability use identical branches."""
+    x_values = np.asarray(x_values, float).copy()
+    y_values = np.asarray(y_values, float).copy()
+    yaw_values = np.asarray(yaw_values, float).copy()
+    if (min(len(x_values), len(y_values), len(yaw_values)) == 0
+            or not all(np.all(np.isfinite(a))
+                       for a in (x_values, y_values, yaw_values))):
+        raise ValueError("Grid coordinates and yaws must be nonempty and finite.")
     shape = (len(y_values), len(x_values))
-
-    reachable = np.zeros(shape, dtype=bool)
-    winning_yaw = np.full(shape, np.nan)
-    winning_joints = np.full(shape + (6,), np.nan)
-
-    stats = {
-        "bound_rejected": 0,
-        "ik_failed": 0,
-        "tested_yaws": 0,
-    }
-
-    # Global vectorized distance check.
-    # This assumes the centered vertical mount defined above.
+    result = MapResult(
+        target.copy(), x_values, y_values, yaw_values,
+        np.zeros(shape, dtype=bool), np.full(shape, np.nan),
+        np.full(shape + (6,), np.nan), np.full(shape, np.nan),
+        {"bound_rejected": 0, "chassis_rejected_yaws": 0,
+         "ik_calls": 0, "ik_branches": 0, "collision_rejected_branches": 0,
+         "accepted_branches": 0, "collision_pairs": {},
+         "eligible_cells_without_solution": 0},
+        scene, base_function, arm_function, mount.copy(),
+    )
+    # Fast, conservative vectorized check for the centered vertical mount.
     grid_x, grid_y = np.meshgrid(x_values, y_values)
-
-    distances = np.sqrt(
-        (target[0, 3] - grid_x) ** 2
-        + (target[1, 3] - grid_y) ** 2
-        + (target[2, 3] - mount[2, 3]) ** 2
-    )
-
+    distances = np.sqrt((target[0,3]-grid_x)**2
+                        + (target[1,3]-grid_y)**2
+                        + (target[2,3]-mount[2,3])**2)
     eligible = distances <= REACH_BOUND + POSITION_TOL
+    result.stats["bound_rejected"] = int(np.count_nonzero(~eligible))
+    total = result.reachable.size
+    completed = result.stats["bound_rejected"]
+    accepted = 0
+    started = last_report = time.perf_counter()
+    print(f"Grid: {total} cells; {np.count_nonzero(eligible)} within reach bound.",
+          flush=True)
 
-    stats["bound_rejected"] = int(
-        np.count_nonzero(~eligible)
-    )
-
-    total = reachable.size
-
-    # Rejected cells are already finished before any IK calls.
-    completed = stats["bound_rejected"]
-    valid_count = 0
-
-    def report(message, force=False):
-        nonlocal last_report
-
-        now = time.perf_counter()
-
-        if not force and now - last_report < STATUS_INTERVAL:
-            return
-
-        last_report = now
-
+    def report():
         print(
-            f"[{now - started:7.2f} s] "
-            f"Completed {completed}/{total} "
-            f"({100.0 * completed / total:.1f}%) | "
-            f"Green: {valid_count} | "
-            f"Distance-rejected: {stats['bound_rejected']} | "
-            f"IK calls: {stats['tested_yaws']}\n"
-            f"    {message}",
+            f"[{time.perf_counter()-started:.2f}s] "
+            f"{completed}/{total} cells ({100*completed/total:.1f}%) | "
+            f"reachable: {accepted} | "
+            f"IK calls: {result.stats['ik_calls']} | "
+            f"colliding branches: {result.stats['collision_rejected_branches']}",
             flush=True,
         )
 
-    print(
-        f"\nConservative reach bound: {REACH_BOUND:.4f} m\n"
-        f"Grid cells: {total}\n"
-        f"Cells eligible for IK: {np.count_nonzero(eligible)}\n",
-        flush=True,
-    )
-
-    report("Global distance check complete.", force=True)
-
-    # Only visit cells that passed the global distance test.
     for iy, ix in np.argwhere(eligible):
-
-        x = x_values[ix]
-        y = y_values[iy]
-
-        for yaw in yaw_values:
-
-            T_world_arm = (
-                np.asarray(
-                    base_function(x, y, yaw),
-                    dtype=float,
-                )
-                @ mount
-            )
-
-            # Transform the world target into the fixed arm frame.
-            target_arm = (
-                inverse_transform(T_world_arm) @ target
-            )
-
-            stats["tested_yaws"] += 1
-
-            joints = solve_arm_ik(
-                target_arm, arm_function
-            )
-
-            if joints is not None:
-
-                reachable[iy, ix] = True
-                winning_yaw[iy, ix] = yaw
-                winning_joints[iy, ix] = joints
-
-                valid_count += 1
-
-                # One successful yaw makes this XY cell green.
-                break
-
-        else:
-            # Runs only when the yaw loop ends without a break.
-            stats["ik_failed"] += 1
-
-        completed += 1
-
-        report(
-            f"Last base position: x={x:.3f}, y={y:.3f} m"
+        best = best_at_parking(
+            x_values[ix], y_values[iy], yaw_values, target,
+            base_function, arm_function, mount, scene, result.stats,
         )
+        if best is not None:
+            result.reachable[iy, ix] = True
+            result.maximum_values[iy, ix] = best.manipulability
+            result.best_joints[iy, ix] = best.joints
+            result.best_yaws[iy, ix] = best.yaw
+            accepted += 1
+        else:
+            result.stats["eligible_cells_without_solution"] += 1
+        completed += 1
+        now = time.perf_counter()
+        if now-last_report >= STATUS_INTERVAL:
+            report()
+            last_report = now
+    report()
+    return result
 
-    report("Reachability calculation finished.", force=True)
 
-    return reachable, winning_yaw, winning_joints, stats
-
-
-# %% Plot-function definition
-#
-# After changing the plotting function, rerun this cell.
-# It does not recalculate the reachability map.
+# %% Plotting and parking query functions -- no map computation
 
 def format_target_pose(target):
-    """Format a transform as position and rotation-vector components."""
-
-    position = np.array2string(
-        target[:3, 3],
-        precision=3,
-        suppress_small=True,
-    )
-    rotation_vector = np.rad2deg(
-        Rotation.from_matrix(target[:3, :3]).as_rotvec()
-    )
-    rotation = np.array2string(
-        rotation_vector,
-        precision=1,
-        suppress_small=True,
-    )
-    return f"xyz={position} m; Rx, Ry, Rz={rotation} deg"
+    p = np.array2string(target[:3,3], precision=3, suppress_small=True)
+    rv = np.array2string(np.rad2deg(Rotation.from_matrix(
+        target[:3,:3]).as_rotvec()), precision=1, suppress_small=True)
+    return f"xyz={p} m; rotation vector={rv} deg"
 
 
-def plot_map(
-    x_values, y_values, reachable, target, yaw_count
-):
-    """Plot the stored reachability results."""
+def map_extent(x, y):
+    dx = abs(x[1]-x[0]) if len(x) > 1 else 0.02
+    dy = abs(y[1]-y[0]) if len(y) > 1 else 0.02
+    return [x[0]-dx/2, x[-1]+dx/2, y[0]-dy/2, y[-1]+dy/2]
 
-    dx = x_values[1] - x_values[0]
-    dy = y_values[1] - y_values[0]
 
-    extent = [
-        x_values[0] - dx / 2,
-        x_values[-1] + dx / 2,
-        y_values[0] - dy / 2,
-        y_values[-1] + dy / 2,
-    ]
-
-    cmap = ListedColormap(["red", "green"])
-    norm = BoundaryNorm([-0.5, 0.5, 1.5], cmap.N)
-
-    fig, ax = plt.subplots(figsize=(9, 8))
-
-    image = ax.imshow(
-        reachable.astype(int),
-        origin="lower",
-        extent=extent,
-        cmap=cmap,
-        norm=norm,
-        interpolation="nearest",
-        aspect="equal",
-    )
-
-    # Show the target's floor-plane projection when it is inside
-    # the plotted grid, without stretching the map's axes.
-    if (
-        extent[0] <= target[0, 3] <= extent[1]
-        and extent[2] <= target[1, 3] <= extent[3]
-    ):
-        ax.plot(
-            target[0, 3],
-            target[1, 3],
-            "k*",
-            markersize=13,
-            label="Target Pose XY projection",
-        )
+def mark_target_xy(ax, target, extent):
+    x, y = target[:2,3]
+    if extent[0] <= x <= extent[1] and extent[2] <= y <= extent[3]:
+        ax.plot(x, y, marker="*", color="white", markeredgecolor="black",
+                markersize=13, linestyle="none", label="Target XY")
         ax.legend(loc="upper right")
 
-    yaw_description = (
-        "one fixed chassis yaw"
-        if yaw_count == 1
-        else f"any of {yaw_count} sampled chassis yaws"
-    )
 
-    ax.set(
-        xlabel="World X (m)",
-        ylabel="World Y (m)",
-        title=(
-            "Closed-form UR5e IK reachability\n"
-            f"Target pose: {format_target_pose(target)}"
-        ),
-    )
-
-    colorbar = fig.colorbar(image, ax=ax, ticks=[0, 1])
-
-    colorbar.ax.set_yticklabels([
-        "No Valid IK Solution",
-        "Valid IK Solution",
-    ])
-
-    fig.tight_layout()
-    plt.show()
-
+def plot_map(result, target_label=None):
+    """Red: no accepted candidate; green: at least one collision-free IK branch."""
+    fig, ax = plt.subplots(figsize=(8,7), layout="constrained")
+    cmap = ListedColormap(["red", "green"])
+    norm = BoundaryNorm([-0.5,0.5,1.5], cmap.N)
+    extent = map_extent(result.x, result.y)
+    im = ax.imshow(result.reachable.astype(int), origin="lower",
+                   extent=extent, cmap=cmap, norm=norm,
+                   interpolation="nearest", aspect="equal")
+    mark_target_xy(ax, result.target, extent)
+    cb = fig.colorbar(im, ax=ax, ticks=[0,1], shrink=.8)
+    cb.ax.set_yticklabels(["No accepted IK", "Collision-free IK"])
+    ax.set(xlabel="Chassis world X (m)", ylabel="Chassis world Y (m)",
+           title=f"Collision-filtered reachability — {target_label or ''}\n"
+                 f"{format_target_pose(result.target)}")
     return fig
 
 
-# %% Calculate reachability — run once per target/grid/model change
-#
-# Keep copies of the map's inputs so that later edits to the global
-# settings do not silently relabel previously calculated results.
-
-target1 = [1.0,1.0,1.0, 0,0,0]
-target2 = [1.0,1.0,1.0,np.pi,0,0]
-target3 = [1.0,1.0,1.0,0,np.pi/2,0]
-target4 = [1.0,1.0,1.0,-np.pi/2,0,0]
-target5 = [1.0,1.0,1.0,np.pi/2, np.pi/2, np.pi/2]
-
-targets = [make_target(target1), make_target(target2), make_target(target3), make_target(target4), make_target(target5)]
-
-
-
-map_x = X_VALUES.copy()
-map_y = Y_VALUES.copy()
-map_yaws = YAW_VALUES.copy()
-#map_target = make_target(TARGET_POSE)
-
-print("Building numerical FK from symbolic DH expressions...", flush=True)
-
-base_function, arm_function, mount = build_kinematics()
-
-# reachable, winning_yaw, winning_joints, stats = calculate_map(
-#     map_x,
-#     map_y,
-#     map_yaws,
-#     map_target,
-#     base_function,
-#     arm_function,
-#     mount,
-# )
-
-reachable_maps = []
-winning_yaw_maps = []
-winning_joints_maps = []
-stats = []
-
-for target in targets:
-    target_reachable, target_winning_yaw, target_winning_joints, target_stats = calculate_map(
-        map_x,
-        map_y,
-        map_yaws,
-        target,
-        base_function,
-        arm_function,
-        mount,
-    )
-
-    reachable_maps.append(target_reachable)
-    winning_yaw_maps.append(target_winning_yaw)
-    winning_joints_maps.append(target_winning_joints)
-    stats.append(target_stats)
-
-# Keep the original downstream variable names pointed at the last target.
-reachable = reachable_maps[-1]
-winning_yaw = winning_yaw_maps[-1]
-winning_joints = winning_joints_maps[-1]
-map_target = targets[-1]
-
-for i, (target_reachable, target_stats) in enumerate(zip(reachable_maps, stats), start=1):
-    print(
-        f"\nTarget {i} - Verified green cells: "
-        f"{np.count_nonzero(target_reachable)}/{target_reachable.size}"
-    )
-    print("Distance-rejected cells:", target_stats["bound_rejected"])
-    print("Other cells without a verified solution:", target_stats["ik_failed"])
-
-
-# %% Plot existing results — rerun without calculating IK
-
-plt.close("all")
-
-for i, (target_reachable, target) in enumerate(zip(reachable_maps, targets), start=1):
-    fig = plot_map(
-        map_x,
-        map_y,
-        target_reachable,
-        target,
-        len(map_yaws),
-    )
-
-# %% Manipulability helper functions
-#
-# Uses functions and variables already defined in your script:
-# DH, dh_transform, inverse_transform, closed_form_solutions,
-# base_function, arm_function, mount, map_x, map_y, map_yaws,
-# map_target, and reachable.
-#
-# Measures ARM manipulability with the chassis stationary.
-# The TCP is assumed to coincide with DH frame 6.
-
-
-def geometric_jacobian_for_manipulability(joints):
-    """Return the arm-base-frame 6x6 geometric velocity Jacobian."""
-
-    transform = np.eye(4)
-
-    origins = []
-    axes = []
-
-    for theta, row in zip(joints, DH):
-
-        # Before applying link i, transform is T_0_(i-1).
-        # Standard DH joint i rotates about z_(i-1).
-        origins.append(transform[:3, 3].copy())
-        axes.append(transform[:3, 2].copy())
-
-        transform = transform @ dh_transform(theta, row)
-
-    tcp_position = transform[:3, 3]
-
-    jacobian = np.zeros((6, 6))
-
-    for j in range(6):
-
-        # Upper rows map joint rates to TCP linear velocity.
-        jacobian[:3, j] = np.cross(
-            axes[j],
-            tcp_position - origins[j],
-        )
-
-        # Lower rows map joint rates to angular velocity.
-        jacobian[3:, j] = axes[j]
-
-    return jacobian
-
-
-def yoshikawa_index(joints):
-    """
-    Calculate w = sqrt(det(J @ J.T)) using singular values.
-
-    This avoids explicitly forming the determinant.
-    DH lengths are in meters; joint angles are in radians.
-    """
-
-    jacobian = geometric_jacobian_for_manipulability(joints)
-
-    singular_values = np.linalg.svd(
-        jacobian,
-        compute_uv=False,
-    )
-
-    return float(np.prod(singular_values))
-
-
-def calculate_max_manipulability():
-    """
-    Score all returned IK branches at each reachable XY cell.
-
-    Returns:
-        maximum_values: maximum index per cell.
-        best_joints: joint configuration producing that value.
-        best_yaws: chassis yaw associated with that configuration.
-
-    NaN indicates that no configuration was scored.
-    """
-
-    shape = reachable.shape
-
-    maximum_values = np.full(shape, np.nan)
-    best_joints = np.full(shape + (6,), np.nan)
-    best_yaws = np.full(shape, np.nan)
-
-    cells = np.argwhere(reachable)
-    total = len(cells)
-
-    started = time.perf_counter()
-
-    print(
-        f"\nCalculating maximum manipulability "
-        f"for {total} reachable cells...",
-        flush=True,
-    )
-
-    if total == 0:
-        return maximum_values, best_joints, best_yaws
-
-    # Print approximately ten progress updates.
-    report_every = max(1, total // 10)
-
-    for completed, (iy, ix) in enumerate(cells, start=1):
-
-        x = map_x[ix]
-        y = map_y[iy]
-
-        best_value = -np.inf
-
-        for yaw in map_yaws:
-
-            # Fixed world-to-arm-base transformation.
-            T_world_arm = (
-                np.asarray(
-                    base_function(x, y, yaw),
-                    dtype=float,
-                )
-                @ mount
-            )
-
-            # Express the fixed world target in the arm frame.
-            target_arm = (
-                inverse_transform(T_world_arm) @ map_target
-            )
-
-            # Request every returned IK branch, rather than
-            # selecting only the first valid solution.
-            solutions = closed_form_solutions(
-                target_arm,
-                arm_function,
-            )
-
-            for joints in solutions:
-
-                value = yoshikawa_index(joints)
-
-                if np.isfinite(value) and value > best_value:
-
-                    best_value = value
-
-                    maximum_values[iy, ix] = value
-                    best_joints[iy, ix] = joints
-                    best_yaws[iy, ix] = yaw
-
-        if (
-            completed == 1
-            or completed % report_every == 0
-            or completed == total
-        ):
-            print(
-                f"[{time.perf_counter() - started:.2f} s] "
-                f"Scored {completed}/{total} cells "
-                f"({100.0 * completed / total:.1f}%)",
-                flush=True,
-            )
-
-    return maximum_values, best_joints, best_yaws
-
-
-# %% Manipulability plotting function
-#
-# Edit and rerun this cell to change the graph's appearance.
-# This cell does not perform IK.
-
-
-def plot_manipulability_map(
-    values,
-    target=None,
-    target_label=None,
-    axis_length=None,
-):
-    """Plot manipulability with fixed black–blue–red color anchors."""
-
-    from matplotlib.colors import LinearSegmentedColormap
-
-    if target is None:
-        target = map_target
-
-    color_min = 0.00
-    color_max = 0.15
-
-    dx = map_x[1] - map_x[0]
-    dy = map_y[1] - map_y[0]
-
-    extent = [
-        map_x[0] - dx / 2,
-        map_x[-1] + dx / 2,
-        map_y[0] - dy / 2,
-        map_y[-1] + dy / 2,
-    ]
-
-    masked_values = np.ma.masked_invalid(values)
-
-    # Positions are fractions of the fixed 0.00–0.20 range.
-    # N=257 includes an exact midpoint entry for blue at 0.10.
+def draw_rotation_axis_xy(ax, target, extent):
+    """Retain the original projected principal rotation-axis arrow."""
+    p = target[:2,3]
+    if not (extent[0] <= p[0] <= extent[1]
+            and extent[2] <= p[1] <= extent[3]):
+        return
+    rv = Rotation.from_matrix(target[:3,:3]).as_rotvec()
+    angle = np.linalg.norm(rv)
+    if angle < 1e-12:
+        return  # No unique rotation axis at the identity orientation.
+    direction = rv[:2] / angle
+    if np.linalg.norm(direction) < 1e-9:
+        return  # Vertical axis has no XY projection.
+    length = .07*min(extent[1]-extent[0],extent[3]-extent[2])
+    end = p + length*direction
+    ax.annotate("", xy=end, xytext=p,
+                arrowprops=dict(arrowstyle="-|>", facecolor="white",
+                                edgecolor="black", lw=1.4), zorder=8)
+    ax.annotate("Rotation axis XY", xy=end, xytext=(5,5),
+                textcoords="offset points",fontsize=9,
+                bbox=dict(facecolor="white",edgecolor="none",alpha=.8))
+
+
+def draw_target_axes(ax, target, length, origin=None, labels=True):
+    """R's columns are target-frame +X,+Y,+Z expressed in world coordinates."""
+    if origin is None:
+        origin = target[:3,3]
+    for k, (color, name) in enumerate(zip(
+            ["red","green","blue"], ["TCP X","TCP Y","TCP Z"])):
+        arrow = length * target[:3,k]
+        ax.quiver(*origin, *arrow, color=color, linewidth=2,
+                  arrow_length_ratio=.18)
+        if labels:
+            ax.text(*(origin+1.1*arrow), name, color=color, fontsize=9)
+
+
+def orientation_inset(ax, target):
+    """Orientation only: target is translated to the origin for readability."""
+    origin = np.zeros(3)
+    draw_target_axes(ax, target, .72, origin=origin)
+    # Fixed world axes are the 3D grid axes; faint dashed world directions
+    # help distinguish the TCP axes from the rotation-vector axis.
+    for v in np.eye(3):
+        ax.plot([0,v[0]], [0,v[1]], [0,v[2]], ls="--", color="gray", lw=.7)
+    ax.set(xlim=(-1,1), ylim=(-1,1), zlim=(-1,1),
+           xlabel="World X", ylabel="World Y", zlabel="World Z",
+           title="Target orientation")
+    ax.set_box_aspect((1,1,1))
+    ax.set_xticks([-1,0,1]); ax.set_yticks([-1,0,1]); ax.set_zticks([-1,0,1])
+    ax.tick_params(labelsize=7)
+    ax.view_init(elev=25, azim=35)
+
+
+# Fixed limits and color anchors from the supplied script: its actual
+# range was 0..0.15, so the yellow midpoint is 0.075 (not 0.10).
+# Change these settings in the plot cell without rerunning IK.
+MANIP_COLOR_MAX = 0.15
+MANIP_MID_COLOR = "yellow"
+
+
+def plot_manipulability_map(result, target_label=None):
+    """Plot best collision-free index with a separate 3D orientation panel."""
     cmap = LinearSegmentedColormap.from_list(
-        "manip_black_blue_red",
-        [
-            (0.0, "black"),  # Index 0.00
-            (0.5, "yellow"),   # Index 0.10
-            (1.0, "red"),    # Index 0.20
-        ],
-        N=257,
-    )
-
+        "manipulation_colors", ["black", MANIP_MID_COLOR, "red"], N=257)
     cmap.set_bad("lightgray")
     cmap.set_over("magenta")
-
-    fig, ax = plt.subplots(figsize=(9, 8))
-
-    image = ax.imshow(
-        masked_values,
-        origin="lower",
-        extent=extent,
-        cmap=cmap,
-        vmin=color_min,
-        vmax=color_max,
-        interpolation="nearest",
-        aspect="equal",
-    )
-
-    # Principal rotation vector expressed in world axes.
-    rotation_vector = Rotation.from_matrix(
-        target[:3, :3]
-    ).as_rotvec()
-
-    rotation_angle = np.linalg.norm(rotation_vector)
-    origin_xy = target[:2, 3]
-
-    if axis_length is None:
-        axis_length = 0.07 * min(
-            extent[1] - extent[0],
-            extent[3] - extent[2],
-        )
-
-    if axis_length <= 0:
-        raise ValueError("axis_length must be positive.")
-
-    target_visible = (
-        extent[0] <= origin_xy[0] <= extent[1]
-        and extent[2] <= origin_xy[1] <= extent[3]
-    )
-
-    if target_visible:
-        ax.plot(
-            origin_xy[0],
-            origin_xy[1],
-            marker="o",
-            color="white",
-            markeredgecolor="black",
-            markersize=6,
-            zorder=8,
-        )
-
-        note = None
-
-        if rotation_angle < 1e-12:
-            note = "Zero rotation: no unique rotation axis."
-
-        else:
-            unit_axis = rotation_vector / rotation_angle
-            projected_axis = unit_axis[:2]
-
-            if np.linalg.norm(projected_axis) < 1e-9:
-                note = "Rotation axis is vertical: zero XY projection."
-
-            else:
-                endpoint_xy = (
-                    origin_xy + axis_length * projected_axis
-                )
-
-                # White arrow remains distinct from the heat-map colors.
-                ax.annotate(
-                    "",
-                    xy=endpoint_xy,
-                    xytext=origin_xy,
-                    arrowprops={
-                        "arrowstyle": "-|>",
-                        "facecolor": "white",
-                        "edgecolor": "black",
-                        "lw": 1.5,
-                        "mutation_scale": 18,
-                    },
-                    zorder=6,
-                )
-
-                ax.annotate(
-                    "Rotation axis XY",
-                    xy=endpoint_xy,
-                    xytext=(5, 5),
-                    textcoords="offset points",
-                    color="black",
-                    fontsize=10,
-                    bbox={
-                        "facecolor": "white",
-                        "edgecolor": "none",
-                        "alpha": 0.85,
-                    },
-                    zorder=7,
-                )
-
-        if note is not None:
-            ax.text(
-                0.02,
-                0.02,
-                note,
-                transform=ax.transAxes,
-                fontsize=9,
-                bbox={
-                    "facecolor": "white",
-                    "edgecolor": "gray",
-                    "alpha": 0.9,
-                },
-                zorder=9,
-            )
-
-    ax.set_xlim(extent[0], extent[1])
-    ax.set_ylim(extent[2], extent[3])
-
-    colorbar = fig.colorbar(
-        image,
-        ax=ax,
-        ticks=[0.00, 0.05, 0.10, 0.15, 0.20],
-        extend="max",
-        format="%.2f",
-    )
-
-    colorbar.set_label(
-        "Maximum Yoshikawa index w (DH lengths in meters)"
-    )
-
-    position = np.array2string(
-        target[:3, 3],
-        precision=3,
-        suppress_small=True,
-    )
-
-    rotation = np.array2string(
-        np.rad2deg(rotation_vector),
-        precision=1,
-        suppress_small=True,
-    )
-
-    heading = "Maximum arm manipulability"
-
-    if target_label is not None:
-        heading += f" — {target_label}"
-
-    ax.set(
-        xlabel="Chassis world X (m)",
-        ylabel="Chassis world Y (m)",
-        title=(
-            f"{heading}\n"
-            "Across returned IK branches and sampled chassis yaws\n"
-            f"Target: xyz={position} m; rotation vector={rotation} deg"
-        ),
-    )
-
-    fig.tight_layout()
-    plt.show()
-
+    fig = plt.figure(figsize=(12,7), layout="constrained")
+    grid = fig.add_gridspec(1,2, width_ratios=[3.0,1.35])
+    ax = fig.add_subplot(grid[0,0])
+    side = fig.add_subplot(grid[0,1], projection="3d")
+    extent = map_extent(result.x, result.y)
+    im = ax.imshow(np.ma.masked_invalid(result.maximum_values),
+                   origin="lower", extent=extent, cmap=cmap,
+                   vmin=0, vmax=MANIP_COLOR_MAX,
+                   interpolation="nearest", aspect="equal")
+    mark_target_xy(ax, result.target, extent)
+    draw_rotation_axis_xy(ax, result.target, extent)
+    fig.colorbar(im, ax=ax, ticks=np.linspace(0, MANIP_COLOR_MAX, 4),
+                 location="bottom", shrink=.85, aspect=30, pad=.13, extend="max",
+                 label="Maximum collision-free Yoshikawa index")
+    ax.set(xlabel="Chassis world X (m)", ylabel="Chassis world Y (m)",
+           title="Maximum arm manipulability")
+    orientation_inset(side, result.target)
+    fig.suptitle(f"{target_label or 'Target'} — {format_target_pose(result.target)}")
     return fig
 
 
-# %% Calculate manipulability for each sampled target
-#
-# This evaluates closed-form IK again to obtain all branches.
-# Keep the robot geometry and joint limits unchanged from those
-# used to generate the original reachability map.
+def get_parking_configuration(x, y, target_number=1, *, exact=False,
+                              results=None):
+    """Retrieve the best configuration at nearest grid cell (or exact XY).
 
-manipulability_results = []
-
-for target_index, target in enumerate(targets):
-    reachable = reachable_maps[target_index]
-    map_target = target
-
-    max_manipulability, max_manip_joints, max_manip_yaws = (
-        calculate_max_manipulability()
-    )
-    manipulability_results.append(
-        (max_manipulability, max_manip_joints, max_manip_yaws)
-    )
-
-    if np.any(np.isfinite(max_manipulability)):
-        best_iy, best_ix = np.unravel_index(
-            np.nanargmax(max_manipulability),
-            max_manipulability.shape,
-        )
-
-        print(f"\nTarget {target_index + 1} - highest index:")
-        print(max_manipulability[best_iy, best_ix])
-
-        print("Associated chassis [x, y, yaw degrees]:")
-        print([
-            map_x[best_ix],
-            map_y[best_iy],
-            np.rad2deg(max_manip_yaws[best_iy, best_ix]),
-        ])
-
-        print("Associated arm joints, in degrees:")
-        print(np.rad2deg(max_manip_joints[best_iy, best_ix]))
-
-# Keep the existing single-map variables referring to the final target.
-max_manipulability, max_manip_joints, max_manip_yaws = (
-    manipulability_results[-1]
-)
+    target_number is ONE-based. exact=False reads stored values only.
+    exact=True solves only the requested parking pose, not the entire map.
+    Returns a ParkingConfiguration or None when no candidate was accepted.
+    """
+    if results is None:
+        results = map_results
+    if not 1 <= target_number <= len(results):
+        raise ValueError("target_number must be an existing 1-based target index.")
+    if not np.all(np.isfinite([x,y])):
+        raise ValueError("Parking coordinates must be finite.")
+    r = results[target_number-1]
+    if exact:
+        return best_at_parking(x,y,r.yaws,r.target,r.base_function,
+                               r.arm_function,r.mount,r.scene)
+    if not (min(r.x) <= x <= max(r.x) and min(r.y) <= y <= max(r.y)):
+        raise ValueError("Requested parking pose is outside the stored grid; use exact=True.")
+    ix = int(np.argmin(np.abs(r.x-x)))
+    iy = int(np.argmin(np.abs(r.y-y)))
+    print(f"Requested ({x:.4f}, {y:.4f}); stored cell "
+          f"({r.x[ix]:.4f}, {r.y[iy]:.4f}) m")
+    if not r.reachable[iy,ix]:
+        return None
+    return ParkingConfiguration(float(r.x[ix]), float(r.y[iy]),
+        float(r.best_yaws[iy,ix]), r.best_joints[iy,ix].copy(),
+        float(r.maximum_values[iy,ix]), r.target.copy(), r.scene,
+        r.base_function, r.mount.copy())
 
 
-# %% Plot stored manipulability maps — rerun without calculating IK
-#
-# Does not close the original binary reachability figure.
+def print_parking_configuration(config):
+    if config is None:
+        print("No collision-free configuration found at the requested parking pose.")
+        return
+    print(f"Chassis XY (m): {config.x:.5f}, {config.y:.5f}")
+    print(f"Chassis yaw (deg): {np.rad2deg(config.yaw):.3f}")
+    print("Arm joints (rad):", np.round(config.joints, 6))
+    print("Arm joints (deg):", np.round(config.joints_deg, 3))
+    print(f"Yoshikawa index: {config.manipulability:.8g}")
 
-manipulability_figs = []
 
-for target_index, (target, result) in enumerate(
-    zip(targets, manipulability_results),
-    start=1,
-):
-    map_target = target
-    target_manipulability = result[0]
-    manipulability_fig = plot_manipulability_map(
-        target_manipulability
-    )
-    manipulability_figs.append(manipulability_fig)
+# ============================================================
+# WIRE FRAME VISUALIZATION
+# ============================================================
+
+def draw_box(ax, T, size, color="gray", alpha=.12):
+    """Draw a transformed box with full dimensions size."""
+    corners = np.array([[i,j,k] for i in (-1,1) for j in (-1,1)
+                        for k in (-1,1)], float) * np.asarray(size)/2
+    corners = corners @ T[:3,:3].T + T[:3,3]
+    faces = [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],
+             [0,2,6,4],[1,3,7,5]]
+    ax.add_collection3d(Poly3DCollection(
+        [corners[f] for f in faces], facecolor=color,
+        edgecolor=color, linewidth=.8, alpha=alpha))
+    return corners
+
+
+def draw_capsule_surface(ax, T, radius, length, color):
+    """Plot cylinder and hemispherical ends using the FCL geometry's pose."""
+    theta = np.linspace(0,2*np.pi,20)
+    # The (rho,z) profile runs from lower pole to upper pole and explicitly
+    # includes both cylinder endpoints. length=0 produces a sphere.
+    a = np.linspace(-np.pi/2,0,8)
+    b = np.linspace(0,np.pi/2,8)
+    rho = radius*np.cos(np.r_[a,b])
+    z = np.r_[-length/2+radius*np.sin(a), length/2+radius*np.sin(b)]
+    rr, tt = np.meshgrid(rho, theta)
+    zz = np.broadcast_to(z, rr.shape)
+    local = np.stack([rr*np.cos(tt), rr*np.sin(tt), zz], axis=-1)
+    world = local @ T[:3,:3].T + T[:3,3]
+    ax.plot_surface(world[:,:,0], world[:,:,1], world[:,:,2],
+                    color=color, alpha=.15, linewidth=0, shade=True)
+    return world.reshape(-1,3)
+
+
+def plot_parking_configuration(config, *, show_capsules=True, show_keepouts=True,
+                               title=None):
+    """Draw one stored/queried configuration; no IK or map recomputation."""
+    if config is None:
+        raise ValueError("Cannot plot a parking pose with no accepted configuration.")
+    fig = plt.figure(figsize=(11,8), layout="constrained")
+    grid = fig.add_gridspec(1,2, width_ratios=[3,1])
+    ax = fig.add_subplot(grid[0,0], projection="3d")
+    detail = fig.add_subplot(grid[0,1])
+    detail.axis("off")
+    scene = config.scene
+    T_base = np.asarray(config.base_function(config.x,config.y,config.yaw),float)
+    T0 = T_base @ config.mount
+    frames = arm_frames(config.joints)
+    world_frames = T0 @ frames
+    points = world_frames[:,:3,3]
+    bounds = [points]
+
+    # Arm DH origins form a kinematic wireframe. They identify joint axes,
+    # not necessarily the physical centers of the offset joint housings.
+    ax.plot(*points.T, "o--", color="black", lw=1.5, ms=4, label="DH chain")
+    # Offset labels slightly so they do not sit on the joint markers.
+    for i in range(6):
+        offset = .022 * np.array([(-1)**i, (-1)**(i//2), .7])
+        ax.text(*(points[i]+offset), f"q{i+1}", color="black", fontsize=9)
+    ax.text(*(points[6]+np.array([.02,.02,.02])), "TCP", fontsize=9)
+    colors = plt.get_cmap("tab10")
+    for body in scene.capsules:
+        T = world_frames[body.frame] @ body.local_pose
+        ends = np.array([[0,0,-body.length/2],[0,0,body.length/2]])
+        ends = ends @ T[:3,:3].T + T[:3,3]
+        color = colors(body.frame)
+        ax.plot(*ends.T, "-", color=color, lw=3, alpha=.85)
+        bounds.append(ends)
+        if show_capsules:
+            bounds.append(draw_capsule_surface(ax,T,body.radius,body.length,color))
+
+    chassis_pose = T_base @ pose_transform([0,0,scene.size[2]/2])
+    bounds.append(draw_box(ax,chassis_pose,scene.size))
+    # Mark the mounting plate origin and its vertical offset.
+    ax.scatter(*T0[:3,3], color="black", marker="s", s=30, label="Mount")
+    ax.scatter(*config.target[:3,3], color="purple", marker="*", s=110,
+               label="Desired TCP")
+    draw_target_axes(ax,config.target,.12)
+    bounds.extend([config.target[:3,3][None,:],
+        config.target[:3,3] + .132*config.target[:3,:3].T])
+    if show_keepouts:
+        for zone,T,_ in scene.obstacles:
+            if zone["shape"] == "box":
+                bounds.append(draw_box(ax,T,zone["size"],"orange",.19))
+            elif zone["shape"] == "sphere":
+                bounds.append(draw_capsule_surface(ax,T,zone["radius"],0,"orange"))
+            else:
+                # Exact cylinder display for cylindrical keep-out volumes.
+                a = np.linspace(0,2*np.pi,30)
+                z = np.array([-zone["height"]/2,zone["height"]/2])
+                aa,zz = np.meshgrid(a,z)
+                verts = np.stack([zone["radius"]*np.cos(aa),
+                                  zone["radius"]*np.sin(aa),zz],axis=-1)
+                verts = verts@T[:3,:3].T+T[:3,3]
+                ax.plot_surface(verts[:,:,0],verts[:,:,1],verts[:,:,2],
+                                color="orange",alpha=.2)
+                ax.add_collection3d(Poly3DCollection(
+                    list(verts),facecolor="orange",alpha=.15))
+                bounds.append(verts.reshape(-1,3))
+    # Equal physical scale prevents the arm from appearing geometrically distorted.
+    all_points = np.vstack(bounds)
+    low, high = all_points.min(0), all_points.max(0)
+    middle = (low+high)/2
+    span = max(float(np.max(high-low)),.3)*.58
+    ax.set(xlim=(middle[0]-span,middle[0]+span),
+           ylim=(middle[1]-span,middle[1]+span),
+           zlim=(middle[2]-span,middle[2]+span),
+           xlabel="World X (m)",ylabel="World Y (m)",zlabel="World Z (m)")
+    ax.set_box_aspect((1,1,1))
+    ax.view_init(elev=25,azim=-55)
+    ax.legend(loc="upper left",fontsize=8)
+    detail.text(0,.95,
+        f"Parking pose\nX = {config.x:.3f} m\nY = {config.y:.3f} m\n"
+        f"Yaw = {np.rad2deg(config.yaw):.1f}°\n\n"
+        + "Arm joint angles\n"
+        + "\n".join(f"q{i+1} = {angle:8.2f}°"
+                   for i,angle in enumerate(config.joints_deg))
+        + f"\n\nManipulability\n{config.manipulability:.6f}",
+        transform=detail.transAxes, va="top",fontsize=11)
+    fig.suptitle(title or "Collision-free UR5e configuration (approximate model)")
+    return fig
+
+
+# %% Calculate all maps -- run this cell once after model/target/grid changes
+
+def calculate_all_maps(target_poses=TARGET_POSES):
+    print("Building symbolic FK and reusable FCL geometry...",flush=True)
+    base_function, arm_function, mount = build_kinematics()
+    scene = CollisionScene()
+    results = []
+    for i,pose in enumerate(target_poses,1):
+        target = make_target(pose)
+        print(f"\nTarget {i}: {format_target_pose(target)}",flush=True)
+        result = calculate_map(X_VALUES,Y_VALUES,YAW_VALUES,target,
+                               base_function,arm_function,mount,scene)
+        results.append(result)
+        print(f"Green cells: {np.count_nonzero(result.reachable)}")
+        for key,val in result.stats.items():
+            if key != "collision_pairs":
+                print(f"  {key}: {val}")
+        # This diagnostic reports the first rejected pair for each branch.
+        print("Most frequent collision pairs:",
+              sorted(result.stats["collision_pairs"].items(),
+                     key=lambda item:item[1],reverse=True)[:5])
+    return results
+
+
+# __name__ guard allows importing and testing helpers without running maps.
+# When running individual VS Code/Spyder cells, run the first two cells
+# (functions), then this calculation cell. It sets map_results for later cells.
+if __name__ == "__main__":
+    map_results = calculate_all_maps()
+    targets = [r.target for r in map_results]
+    reachable_maps = [r.reachable for r in map_results]
+    winning_joints_maps = [r.best_joints for r in map_results]
+    winning_yaw_maps = [r.best_yaws for r in map_results]
+    manipulability_results = [
+        (r.maximum_values,r.best_joints,r.best_yaws) for r in map_results
+    ]
+    # These aliases preserve the original final-target variable convention.
+    map_x, map_y, map_yaws = map_results[-1].x, map_results[-1].y, map_results[-1].yaws
+    map_target = targets[-1]
+    reachable, winning_joints, winning_yaw = (
+        reachable_maps[-1], winning_joints_maps[-1], winning_yaw_maps[-1])
+    max_manipulability, max_manip_joints, max_manip_yaws = manipulability_results[-1]
+
+
+# %% Plot stored reachability maps -- rerun without calculating IK
+
+if __name__ == "__main__":
+    reachability_figs = [plot_map(r, f"Target {i}")
+                         for i,r in enumerate(map_results,1)]
+    plt.show()
+
+
+# %% Plot stored manipulability maps -- rerun without calculating IK
+
+if __name__ == "__main__":
+    manipulability_figs = [plot_manipulability_map(r, f"Target {i}")
+                           for i,r in enumerate(map_results,1)]
+    plt.show()
+
+
+# %% Query parking poses and plot them separately -- edit coordinates here
+
+# Each entry: (target number, chassis world x in meters, chassis world y in meters).
+# Example: use positions of maximum manipulability for each target if this
+# list is empty. Replace with your own parking positions of interest.
+PARKING_POSES_OF_INTEREST = [
+    # (1, 0.60, 1.00),
+    # (3, 1.20, 0.70),
+]
+# False: use nearest grid cell; no new IK. True: solve only the exact XY.
+EXACT_PARKING_QUERY = False
+SHOW_COLLISION_CAPSULES = True
+
+if __name__ == "__main__":
+    queries = PARKING_POSES_OF_INTEREST.copy()
+    if not queries:
+        for i,r in enumerate(map_results,1):
+            if np.any(r.reachable):
+                iy,ix = np.unravel_index(np.nanargmax(r.maximum_values),
+                                         r.maximum_values.shape)
+                queries.append((i,r.x[ix],r.y[iy]))
+    parking_configurations = []
+    parking_figs = []
+    for i,x,y in queries:
+        print(f"\nTarget {i} — parking query")
+        config = get_parking_configuration(x,y,i,exact=EXACT_PARKING_QUERY)
+        print_parking_configuration(config)
+        if config is not None:
+            parking_configurations.append(config)
+            parking_figs.append(plot_parking_configuration(
+                config,show_capsules=SHOW_COLLISION_CAPSULES,
+                title=f"Target {i} — parking ({config.x:.3f}, {config.y:.3f}) m"))
+    plt.show()
 
 # %%
